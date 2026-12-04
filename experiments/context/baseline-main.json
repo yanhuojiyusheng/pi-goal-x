@@ -1,6 +1,6 @@
 {
   "generatedAtCommit": "main",
-  "measuredAt": "2026-11-25",
+  "measuredAt": "2026-12-04",
   "fixtures": [
     {
       "fixture": "active-regular-10-tasks",
@@ -584,17 +584,17 @@
         "sdkGuidanceChars": 1141,
         "hostToolSchemaChars": 2555,
         "childRequestChars": 0,
-        "extensionMessageChars": 2154,
-        "extensionAttributableChars": 9381,
+        "extensionMessageChars": 2311,
+        "extensionAttributableChars": 9538,
         "baseSystemChars": 3671,
         "extensionSystemChars": 0,
-        "goalStateChars": 2011,
+        "goalStateChars": 2165,
         "checkpointChars": 0,
         "historicalCheckpointChars": 0,
         "toolSchemaChars": 6086,
-        "messageChars": 2423,
-        "totalSerializedChars": 14738,
-        "estimatedTokens": 3685
+        "messageChars": 2580,
+        "totalSerializedChars": 14895,
+        "estimatedTokens": 3724
       },
       "semantic": {
         "objective": 1,
@@ -868,10 +868,10 @@
     }
   ],
   "totals": {
-    "totalSerializedChars": 345823,
-    "estimatedTokens": 86466,
+    "totalSerializedChars": 345980,
+    "estimatedTokens": 86505,
     "childRequestChars": 15228,
-    "combinedSerializedChars": 361051,
-    "extensionAttributableChars": 230596
+    "combinedSerializedChars": 361208,
+    "extensionAttributableChars": 230753
   }
 }

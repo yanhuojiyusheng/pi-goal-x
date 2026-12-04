@@ -174,7 +174,7 @@ export function renderQuestionnaire(args: RenderArgs): string[] {
 			// Proposal confirmations keep their segment protection (tasks +
 			// auditor + options within the bound; the objective-box middle
 			// stays in the scrollback presentation).
-			lines = fitDialogLines(lines, maxDialogLines, protectedCount, proposalSegments);
+			lines = fitDialogLines(lines, maxDialogLines, protectedCount, proposalSegments, null, hint);
 		} else if (!inputMode && !onSubmitTab(state) && layout.questionBlockEnd >= 0) {
 			// Plain select-mode question tab: all options in frame;
 			// question/context yields first (it stays in the transcript).
@@ -201,5 +201,6 @@ export function renderQuestionnaire(args: RenderArgs): string[] {
 			}
 		}
 	}
-	return lines;
+	// The fit adds its own rows ("… +N more"), so the width rule applies again.
+	return lines.map((line) => (visibleWidth(line) > safeWidth ? truncateToWidth(line, safeWidth) : line));
 }

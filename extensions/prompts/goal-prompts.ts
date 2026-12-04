@@ -48,51 +48,6 @@ function assertBounded(content: string): void {
 /** Cap on the objective block inside prompts (escaping + truncation). */
 export const MAX_OBJECTIVE_BLOCK_CHARS = 1_500;
 
-/** Cap on pending tasks rendered inline in the prompt (P1-4 trim). */
-const MAX_PENDING_RENDERED = 3;
-
-/**
- * PR E prompt profile: compact-v2 (default) removes duplicate renderings;
- * legacy-v1 is the emergency A/B fallback for one minor release. It restores
- * ONLY pre-optimization active-prompt wording — never full checkpoint
- * persistence (issue #30 stays fixed in both profiles).
- */
-export function promptProfile(env: NodeJS.ProcessEnv = process.env): "compact-v2" | "legacy-v1" {
-	return env.PI_GOAL_PROMPT_PROFILE === "legacy-v1" ? "legacy-v1" : "compact-v2";
-}
-
-/** Render only PENDING nodes (depth-aware); completed/skipped collapse to counts. */
-function renderPendingTasks(tasks: GoalTask[], indent: number, rendered: { count: number; stop: boolean; skipId?: string }): string[] {
-	if (rendered.stop) return [];
-	const prefix = "  ".repeat(indent);
-	const lines: string[] = [];
-	for (const task of tasks) {
-		if (task.status !== "pending") {
-			// Completed/skipped: not rendered; their pending descendants still are.
-			if (task.subtasks && task.subtasks.length > 0) {
-				lines.push(...renderPendingTasks(task.subtasks, indent, rendered));
-			}
-			continue;
-		}
-		if (task.id !== undefined && task.id === rendered.skipId) {
-			if (task.subtasks) lines.push(...renderPendingTasks(task.subtasks, indent + 1, rendered));
-			continue;
-		}
-		if (rendered.count >= MAX_PENDING_RENDERED) {
-			rendered.stop = true;
-			return lines;
-		}
-		rendered.count++;
-		const lw = task.lightweightSubtasks ? " (lightweight)" : "";
-		const contract = task.verificationContract ? ` — contract: ${excerpt(task.verificationContract, 240, "tasks")}` : "";
-		lines.push(`${prefix}[ ] ${excerpt(task.id, 80, "tasks")}: ${excerpt(task.title, 180, "tasks")}${lw}${contract}`);
-		if (task.subtasks && task.subtasks.length > 0) {
-			lines.push(...renderPendingTasks(task.subtasks, indent + 1, rendered));
-		}
-	}
-	return lines;
-}
-
 /**
  * Bounded task-list block: the current work, the contracts it inherits and one
  * next step; every other entry stays retrievable through get_goal. The whole
@@ -102,52 +57,7 @@ function renderPendingTasks(tasks: GoalTask[], indent: number, rendered: { count
 export function taskListBlock(goal: GoalRecord, settings?: GoalSettings): string {
 	if (settings?.disableTasks) return "";
 	if (!goal.taskList || goal.taskList.tasks.length === 0) return "";
-	const index = taskIndex(goal.taskList.tasks);
-	if (promptProfile() !== "legacy-v1") return compactTaskList(goal, index);
-	const {complete, skipped, pending: pendingTasks} = index;
-	const total = index.ordered.length;
-	const pending = pendingTasks.length;
-	const lines: string[] = [];
-	lines.push(`[TASK LIST — ${complete}/${total} tasks complete${skipped > 0 ? ` (${skipped} skipped)` : ""}]`);
-	// §8.1: surface the persisted execution focus (current task), with its
-	// verification contract when present, so the next continuation prompt
-	// carries the contract of the task the agent is working on.
-	const legacyCurrent = taskCursor(goal.currentTaskId, index).current;
-	if (legacyCurrent) {
-		const contract = legacyCurrent.verificationContract ? ` (contract: ${excerpt(legacyCurrent.verificationContract, 600, "tasks")})` : "";
-		lines.push(`  Current: ${excerpt(legacyCurrent.id, 80, "tasks")} · ${excerpt(legacyCurrent.title, 180, "tasks")}${contract}`);
-	}
-	// Finishing a phase's last subtask clears the current task, so nothing would
-	// point at the phase that is still open. Name it, but only when no task is current.
-	const legacy = promptProfile() === "legacy-v1";
-	if (legacy) {
-		// legacy-v1: pre-PR-E wording (current task also appears as a generic
-		// pending item; UI shortcut hint included).
-		const rendered = { count: 0, stop: false };
-		lines.push(...renderPendingTasks(goal.taskList.tasks, 0, rendered));
-		const hiddenPending = Math.max(0, (pending ?? 0) - rendered.count - (legacyCurrent && pendingTasks?.some(t => t.id === legacyCurrent.id) ? 1 : 0));
-		if (hiddenPending > 0) {
-			lines.push(`  (+${hiddenPending} more pending — expand the dashboard with Ctrl+Shift+T)`);
-		}
-	} else {
-		// compact-v2: the current task appears ONCE (in the Current line above);
-		// visible pending items exclude it.
-		const rendered = { count: 0, stop: false, skipId: legacyCurrent?.id };
-		lines.push(...renderPendingTasks(goal.taskList.tasks, 0, rendered));
-		const hiddenPending = Math.max(0, (pending ?? 0) - rendered.count - (legacyCurrent && pendingTasks?.some(t => t.id === legacyCurrent.id) ? 1 : 0));
-		if (hiddenPending > 0 && rendered.count === 0) {
-			// Nothing visible at all: point at the next actionable task instead.
-			const next = pendingTasks?.find((t) => t.id !== legacyCurrent?.id);
-			if (next) lines.push(`  Next pending: ${next.id} — ${next.title}`);
-		}
-		if (hiddenPending > 0) {
-			lines.push(`  ${hiddenPending} additional pending tasks omitted; retrieve with get_goal(section="tasks").`);
-		}
-	}
-	if (goal.taskList.blockCompletion && pending! > 0) {
-		lines.push("  TASK GATE: do not request completion while tasks remain in [ ] pending state");
-	}
-	return lines.join("\n");
+	return compactTaskList(goal, taskIndex(goal.taskList.tasks));
 }
 
 function taskAncestors(task: GoalTask, index: TaskIndex): GoalTask[] {
@@ -296,7 +206,7 @@ let promptCacheChars = 0;
 function cachedPrompt(goal: GoalRecord, settings: GoalSettings | undefined, kind: "goal" | "continuation", build: () => string): string {
 	const key = [kind, goal.id, goal.status, goal.autoContinue, goal.sisyphus, goal.objective,
 		goal.verificationContract, settings?.disableTasks ? undefined : taskIndex(goal.taskList?.tasks),
-		goal.taskList?.blockCompletion, promptProfile(), goal.currentTaskId, settings?.disableTasks, settings?.disableContracts, settings?.maxAutonomousRuns !== 0, settings?.strictExecutionContract === true, !!goal.scheduler?.wait, settings?.commands ? JSON.stringify(settings.commands) : undefined];
+		goal.taskList?.blockCompletion, goal.currentTaskId, settings?.disableTasks, settings?.disableContracts, settings?.maxAutonomousRuns !== 0, settings?.strictExecutionContract === true, !!goal.scheduler?.wait, settings?.commands ? JSON.stringify(settings.commands) : undefined];
 	for (let i = promptFragmentCache.length - 1; i >= 0; i--) {
 		const entry = promptFragmentCache[i]!;
 		if (key.every((part, j) => part === entry.key[j])) return entry.value;

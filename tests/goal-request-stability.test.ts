@@ -12,6 +12,8 @@ import { createExtensionHarness } from "./support/extension-harness.ts";
 import { createGoal } from "../extensions/goal-record.ts";
 import { goalPromptParts } from "../extensions/prompts/goal-prompts.ts";
 import { removeDir, tempDir } from "./support/fs.ts";
+import { stabilizationHarness } from "./support/stabilization-utils.ts";
+import { mutateSettingsLayer } from "../extensions/settings/mutate.ts";
 
 function toolDefinitions(cwd: string): string[] {
 	const h = createExtensionHarness({ cwd, sessionId: "stability" });
@@ -90,3 +92,35 @@ test("pausing, resuming and changing tasks never change the advertised tools", a
 		removeDir(cwd);
 	}
 });
+
+// Single-block runs pin one block for the whole run and never send a trailing
+// request-only tail, so every provider (including history-replaying ones like
+// pi-claude-bridge) gets a literal prefix extension across requests.
+for (const provider of [undefined, "anthropic", "claude-bridge"] as const) {
+	test(`requests keep a literal prefix on ${provider ?? "an unnamed provider"} with no request-only tail`, async () => {
+		const h = stabilizationHarness();
+		try {
+			await h.start();
+			if (provider) h.ctx.model = { provider, id: "sonnet" };
+			mutateSettingsLayer({ scope: "project", cwd: h.cwd, mutation: { op: "set", path: ["maxAutonomousRuns"], value: 20 } });
+			mutateSettingsLayer({ scope: "project", cwd: h.cwd, mutation: { op: "set", path: ["showContextUsage"], value: true } });
+			h.core.focus.updateFocused({ ...h.core.state.goal!, tokenBudget: 1_000_000 }, h.ctx);
+			const base: any[] = [{ role: "user", content: "history", timestamp: 1 }];
+			let previous: any[] | undefined;
+			for (let turn = 0; turn < 6; turn++) {
+				h.ctx.getContextUsage = () => ({ tokens: 100 * (turn + 1), contextWindow: 1000 });
+				h.core.state.goal!.usage.tokensUsed += 1234;
+				if (turn === 3) h.core.state.goal!.scheduler = { ...h.core.state.goal!.scheduler!, used: 2 };
+				const sent = (await h.event("context_with_system", { messages: base })).messages;
+				assert.equal(sent.filter((m: any) => m.customType === "pi-goal-live-context").length, 1, "one pinned block per request");
+				if (previous) {
+					assert.deepEqual(sent.slice(0, previous.length), previous, `request ${turn + 1} must literally extend request ${turn}`);
+				}
+				assert.doesNotMatch(JSON.stringify(sent), /Goal snapshot:|Next automatic attempt/);
+				previous = sent;
+				base.push({ role: "assistant", content: "work", timestamp: base.length + 1 });
+			}
+			assert.match(JSON.stringify(previous), /Autonomous runs: 0\/20/);
+		} finally { await h.cleanup?.(); }
+	});
+}

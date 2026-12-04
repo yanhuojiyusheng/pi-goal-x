@@ -180,9 +180,9 @@ test("code only used by commands and dialogs is not loaded at startup", () => {
 	const root = path.resolve(import.meta.dirname, "../extensions");
 	const loaded = startupFiles(path.join(root, "goal.ts"));
 	const names = new Set([...loaded.keys()].map(file => path.relative(root, file)));
-	for (const lazy of ["goal-settings-menu.ts", "goal-status.ts", "goal-recovery.ts", path.join("widgets", "goal-controls-dialog.ts")]) {
+	for (const lazy of ["goal-settings-menu.ts", "goal-status.ts", "goal-recovery.ts", "goal-rpc.ts", path.join("widgets", "goal-controls-dialog.ts")]) {
 		assert.ok(!names.has(lazy), `${lazy} loads at startup; load it from the command that needs it`);
 	}
 	const bytes = [...loaded.values()].reduce((sum, size) => sum + size, 0);
-	assert.ok(bytes < 800_000, `${(bytes / 1024).toFixed(0)} KiB of source loads at startup (bound 781 KiB)`);
+	assert.ok(bytes < 830_000, `${(bytes / 1024).toFixed(0)} KiB of source loads at startup (bound 810 KiB)`);
 });

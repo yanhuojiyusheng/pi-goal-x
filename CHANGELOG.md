@@ -4,6 +4,98 @@ All notable changes to pi-goal-x are documented here.
 
 ## [Unreleased]
 
+## [0.35.6] — 2026-12-03
+
+Includes #214 and #215.
+
+### Fixed
+
+- On `claude-bridge` (pi-claude-bridge), every request ended with a goal text that the next request dropped. The bridge keeps everything it is sent, so it could not extend its session and cached the whole prompt again on every request (78k to 106k tokens in the report). On providers that replay history, the usage and context lines and the idle pacing line are no longer sent, and the other notes (run count, waits, stalls, reminders after compaction) go with the task list, which is only added when it changes. Reported by @paxcalpt (#213), who also proposed the approach.
+
+## [0.35.5] — 2026-11-30
+
+Includes #207 to #211.
+
+### Fixed
+
+- The token budget and `tokensUsed` missed the last request of a goal: the turn that completes, pauses or blocks the goal was dropped because the goal was no longer active when the turn ended. It also never counted the completion auditor or the Blocker Oracle, so a goal with an audit used more tokens than it showed. Both are now counted, including rejected, interrupted and failed audits. Reported by @Djony21x (#203).
+- The auditor and the Blocker Oracle now shut down the extensions they start (`auditorProjectResources`, `oracle.projectResources`) before disposing the child session, as Pi does for its own sessions. Before, a watcher or timer in such an extension could stay alive and fail later with a stale-context error. Reported by @Djony21x (#205).
+- The goal confirmation dialog showed only the first task when its contract wrapped onto a second line, and hid later tasks without saying so. The task list now stays whole, and when the terminal is too short for it the dialog says how many lines are left out. Reported by @Djony21x (#204).
+
+- Goal blocks restarted on every request when another extension added a note at the end of each request and dropped it from the next one (pi-lens does this on providers where it does not keep its findings). The notes have no time stamp, so we took the end of history to have been rewritten and moved the blocks to the end each time, which loses the cache from the first block on. Blocks now stay before such notes, and move up to where the notes start if they were placed after one. Found by running pi-lens against a mock provider (#187).
+
+- After a reload, the old extension kept answering host RPC requests beside the new one (Pi keeps one event bus across reloads). A host could get "unavailable" from the old extension, or two replies to one action. Each session now answers only while it is open.
+- Terminal lines wider than the terminal: the audit progress and result widgets, the "no goal focused" panel, the "… +N more" rows of the question dialog, and the task list confirmation box could draw past the edge in a narrow terminal, and the confirmation box threw at one column. All are cut to the terminal width now.
+- Old checkpoint messages for a blocked or budget-limited goal showed their status as "unknown".
+
+### Changed
+
+- The auditor code is loaded when an audit or Oracle consultation first runs, not at startup. This keeps the startup size under its limit and changes nothing else.
+
+### Added
+
+- Host RPC now reaches everything: `action` `command` runs any slash command by id, `settings.set` and `settings.unset` change settings with the same checks and effects as `/goal-settings`, and a new `settings` method reads them. Hosts that run Pi as a process can now do all that a terminal user can. Nothing is added to any request.
+- Tests for the classes of bug behind #203, #204 and #205: the real auditor and Oracle run through the real SDK (every request counted, every child extension shut down), the lifecycle fuzz now checks token counts, host RPC replies and dashboard widths after every step, and a render fuzz draws every dashboard and dialog at random terminal sizes. The heavy scale-ups are opt-in (`FUZZ_TO`, `RENDER_FUZZ_TO`); the default run stays fast.
+- Host RPC: a host that runs Pi as a process (a web app, an editor, a workspace tool) can now show the goal dashboard and control it over Pi's event bus. `snapshot` returns the same model the terminal dashboard draws; `action` runs pause, resume, refresh, the auditor on or off, abort audit, focus and complete task through the existing code paths, with the existing task rules. It adds nothing to a request, tool or prompt, and loads on the first request. See `docs/host-rpc.md`. Based on the idea and wire format of #206 by @YsDirector, who built the first version and checked it against a real host; the code is new.
+- `/goal-status verbose` and the cache-drop warning now also say whether the start of the request stayed the same between requests, and if not, what changed first: the tool list, the system prompt, or an earlier message. A miss caused by another extension (for example one that changes tools or edits history) can now be told apart from one caused by us. It only reads the request, so it adds nothing to it (#187).
+
+## [0.35.4] — 2026-11-28
+
+Includes #188 to #194 (prompt cache fixes for #187) and #197.
+
+### Fixed
+
+- `auditorProjectResources` and `oracle.projectResources` did not load anything: the option we passed is not part of the Pi SDK, so the child session fell back to an empty settings manager and never found the packages registered in `settings.json`. A permission extension therefore never applied to the auditor or the Oracle. They now load the same packages and extensions as the main session and start them. The default (off) is unchanged and still loads no extensions; the docs now say plainly that this is not a sandbox. Reported by @Djony21x (#196).
+- A restart or `/resume` could miss the saved goal blocks, or mix them with older ones, in three cases: blocks dropped and added again at the same place on a different history, a restart that could not restore followed by new blocks, and a note added to a message by another extension. Found by a new random test; the saved blocks are also about a third of the size they were.
+- Another extension that edits the newest message on every request (to add a time stamp, for example) made the goal blocks jump to the end of the conversation each time. The cache was lost from the first goal block on, so a long conversation missed almost entirely on every request while a goal was active. A message that is the same message with new text now leaves the blocks where they are. Many edited messages at once, or a different message in the same place, still count as a rewrite.
+- `/goal-status verbose` and the cache-drop warning now say when the goal blocks were last restarted and why, so a cache problem can be traced to its cause.
+- Pause and resume cycles no longer reset the prompt cache every sixth time. Each cycle repeated the full policy block, and at 12 blocks the retained blocks were dropped, so the whole conversation went uncached once. A policy that returns to an earlier text now adds a one-line pointer to the block already in history.
+- A `/reload` no longer drops the retained goal blocks. The next request keeps the cached prefix when the conversation is unchanged.
+- A process restart or `/resume` no longer drops the retained goal blocks. They are saved in the session file and checked against the history before reuse.
+- Switching straight to another goal, or changing a goal's objective, verification contract or sisyphus mode, no longer resets the prompt cache. The new policy block and task list are added at the end.
+- Ending a goal no longer makes the next request a full prompt-cache miss. The goal blocks already sent used to be dropped when the goal completed, which moved everything after them. They now stay, and one short block says no goal is active. The same goes for an open goal draft (the goal is put on hold), a stale checkpoint and a pool of unfocused goals. Starting a new goal after one ended no longer resets them either (#187).
+- A message that could not be copied for the history check (a class instance in a tool result, for example) made every request look rewritten and reset the goal blocks each time. It is now compared by a hash of its JSON.
+- A host that gives no session id now gets the same retained blocks as one that does, keyed by its session object. Before, nothing was kept and each request broke the prefix.
+- The busiest session is no longer the first one dropped when many session and model combinations have been seen.
+- Starting another session in the same process (an SDK host with two sessions, for example) wiped the first session's retained goal blocks, so its next request lost the cache from the first block on. A start now forgets only its own conversation.
+- A restart, `/resume` or `/tree` move rewrote every saved goal block into the session file even when nothing had changed (up to about 24 KiB each time). Restoring now keeps what is live, so only real changes are saved.
+- After a stale checkpoint or an unfocused reminder, a switch to a goal without tasks left the old goal's task list as the only one in history. It is now voided like a direct switch.
+- The `[PI GOAL RESTORED]` pointer named a policy only by its first line, which every policy of one goal shares, so after a tweak it could point at the outdated block. It now names the block by number.
+- Opening a goal draft while a goal was active (or hiding the unfocused reminder) dropped every retained block and lost the cache. The blocks now stay and a `[PI GOAL ON HOLD]` block says to set them aside, as the docs already said.
+- A session pushed out of the tracked set no longer keeps its saved-state record, so its next start writes a full, clean set.
+- Tests: `tests/support/mock-anthropic-cache.mjs` models Anthropic's cache (breakpoints, 20-block lookback, 1024-token minimum, 5-minute and 1-hour lifetimes, hits renewing them) and reports `cache_read_input_tokens` and `cache_creation_input_tokens`. Real SDK sessions run against it, in random walks, and assert that what one request cached the next one reads.
+- A failed save (a full disk, say) could leave the session file out of step with what was live: later saves built on a gap, and a restart brought back blocks that had been dropped or missed ones that were current. The next save now starts over with a reset.
+- Damaged session entries (a wrong type, a reordered block) could throw while restoring or put a block inside a tool batch. They are now skipped, and blocks saved out of order are not restored.
+- Tests: long random walks through models of OpenAI, Gemini, DeepSeek, xAI, Bedrock and OpenRouter caching as well as Anthropic's, with shrinking to the shortest failing list, plus random walks of the goal tools and commands. See `docs/prompt-caching.md`.
+
+## [0.35.3] — 2026-11-26
+
+Includes #183 and #185.
+
+### Added
+
+- A goal that goes four automatic turns in a row without a tool call is now paused, with the reason shown. Before, a reply like "Standing by" was followed by another full request, again and again, until a run limit stopped it. Any tool call resets the count. Change it with `maxIdleTurns` (`0` turns it off). It stays off for people who turned on slow repeated idle replies.
+- Other extensions can hold continuation while background work runs, by sending `pi-goal:busy` with a job count. No turns are queued while jobs run, and one goes out when they finish, or after 60 minutes if a job never reports back. See `docs/advanced-usage.md` (#124).
+- A verification contract can name a command, such as ``Verify command: `npm test` ``. It runs before the auditor. If it fails, the completion is rejected without an audit; if it passes, the auditor gets its output. A command only runs after you have confirmed it in a draft, a tweak or `/goal-direct`, and the trust list is kept in your Pi agent folder, not the project.
+- Optional audit limits, both off by default: `auditorTimeoutMinutes` and `auditorMaxToolCalls`. An audit that goes past either is stopped without a verdict, and the goal stays open.
+- `/goal-status verbose` shows how much of the prompt the provider read from its cache, and a warning appears if hits fall to nearly zero twice in a row after working well.
+- `maxGoalMinutes` pauses a goal after that many minutes of active time.
+- `draftStyle: "propose"` makes `/goal` and `/sisyphus` draft at once and list their assumptions, instead of asking questions first (#120).
+
+### Changed
+
+- The `Goal snapshot: …` usage line is only sent to the model when the goal has a token budget or `showContextUsage` is on. It changed on every request and could be read as context running out (#76). The goal policy block loses one sentence when there is no budget, so the first request after upgrading is uncached for that block.
+- After compaction, the resync text lists the evidence of the five most recently completed tasks, so what the agent already found out is not lost.
+- The draft prompt tells the agent about the verify command.
+
+### Removed
+
+- The `PI_GOAL_PROMPT_PROFILE=legacy-v1` fallback. It was meant to last one minor release.
+
+### Fixed
+
+- Saving a setting now waits up to 5 seconds for the settings lock instead of 1. On a busy machine a second writer could time out with "Timed out acquiring the settings lock" (seen as a flaky test in CI, noted by @selimerunkut on #184).
+
 ## [0.35.2] — 2026-11-26
 
 Includes #179 to #181.

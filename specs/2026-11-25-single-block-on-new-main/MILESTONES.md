@@ -135,3 +135,47 @@ would mean porting code this branch deliberately does not have.
 Note for anyone running the suite: `.pi/pi-goal-x-settings.json` overrides
 `keybindings.dashboard.toggleExpand` to `ctrl+alt+d`, which fails five
 `tests/goal-widget.test.ts` cases. Move it aside before `npm test`.
+
+## Merging upstream 0.35.3–0.35.6 (`eeb8725`)
+
+Merged `main` (`eeb8725`, v0.35.6) into the single-block `dev` line while keeping
+every design choice of this branch intact:
+
+- Preserved `dev`'s single-block architecture (`FreshLiveBlock`, `goalContextParts`,
+  `derivedTaskCursor`, `compactTaskList`, `cursorAction` from `d9f58da`, and
+  `stateReanchorRequests` compatibility).
+- Merged upstream features and fixes: `#183` (idle-turn breaker, `pi-goal:busy`
+  hold, `maxGoalMinutes`, verify-command gate, audit limits, `draftStyle`,
+  `CacheStats`, and `legacy-v1` removal), `#185` (5 s settings lock), `#197`
+  (auditor & Oracle `projectResources` loading and `goal-message-snapshot.ts`),
+  `#202` (`RequestTrace` and `pi-lens` trailing-note handling), `#207` (complete
+  turn & child-session token accounting, child `session_shutdown`, lazy auditor),
+  and `#208`–`#211` (Host RPC, format/render fuzz, and real-SDK flow tests).
+- Ported upstream's generic retention improvements onto single-block
+  `LiveTailRetention` and `goal-events.ts`: `goal-message-snapshot.ts`
+  `SerializedMessage` fallback, `sharedLiveRetention()` across `/reload`,
+  `clearMatching` per-session cleanup, LRU session eviction, `sessionManager`
+  `WeakMap` keying when `sessionId` is absent, trailing timestamp-less note
+  anchoring (`stableLength = messages.length - notes`), post-anchor small-edit
+  tolerance (`MAX_EDITED_MESSAGES = 2`), and `restartNote()` / `restartInfo()`.
+- Excluded multi-block-only persistence and lifecycle machinery:
+  `extensions/goal-live-persist.ts`, `[PI GOAL ENDED]` / `[PI GOAL ON HOLD]` /
+  `[PI GOAL RESTORED]` / `TASK_LIST_NONE`, `specs/2026-11-28-cache-lifecycle`,
+  and the multi-block cache fuzzers/workers.
+
+Validation on this merged tree:
+
+- `npm run check` (`tsc --noEmit`): PASS (0 errors).
+- `npm run lint` (`eslint .`): PASS (0 errors).
+- `npm run test:selfcheck`: PASS (110 unit + 1 integration + 11 e2e entries).
+- `npm run context:gate`: PASS (24 fixtures against regenerated
+  `experiments/context/baseline-main.json`).
+- `npm run context:cache-gate`: PASS (408 adapter scenarios; 408 exact approved
+  display deltas; 1,000 bounded transitions).
+- `tests/integration/extension.test.ts`: 31/31 PASS.
+- `npm test` (unit suite): 1431/1437 pass across 110 files (only the pre-existing
+  `experiment harness shell tests pass` failure and the 5 `.pi/pi-goal-x-settings.json`
+  `toggleExpand` keybinding overrides in `tests/goal-widget.test.ts`).
+- `npm run test:e2e`: 38/39 pass across 11 files (only the pre-existing
+  `tests/e2e/goal-lifecycle-dashboard.test.ts:189` cursor mismatch inherited
+  from `44a5978`, where `derivedTaskCursor` descends `t3` to `t3.3`).

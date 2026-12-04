@@ -2,6 +2,8 @@ import type { Model } from "@earendil-works/pi-ai";
 import {
 	createAgentSession,
 	createExtensionRuntime,
+	DefaultResourceLoader,
+	getAgentDir,
 	SessionManager,
 	SettingsManager,
 	type AgentSessionEvent,
@@ -10,6 +12,7 @@ import {
 	type ResourceLoader,
 } from "@earendil-works/pi-coding-agent";
 import type { GoalRecord } from "./goal-record.ts";
+import { assistantTurnTokens } from "./goal-messages.ts";
 import { buildGoalAuditorPrompt } from "./goal-auditor-prompt.ts";
 import { type GoalSettings, type ThinkingLevel } from "./settings/schema.ts";
 import { loadGoalSettings } from "./settings/resolve.ts";
@@ -44,6 +47,23 @@ export interface GoalAuditorResult {
 	model?: string;
 	thinkingLevel?: ThinkingLevel;
 	error?: string;
+	/** Uncached input and output tokens the audit spent, counted the same way as the goal's own usage. */
+	tokens?: number;
+}
+
+/**
+ * Ends a child session the way Pi ends its own: extensions it started get `session_shutdown`
+ * before the session is disposed, so watchers and timers are stopped, not left running.
+ */
+export async function disposeChildSession(session: {
+	dispose?: () => void;
+	extensionRunner?: { hasHandlers?: (event: string) => boolean; emit?: (event: never) => Promise<unknown> };
+}): Promise<void> {
+	try {
+		const runner = session.extensionRunner;
+		if (runner?.hasHandlers?.("session_shutdown")) await runner.emit?.({ type: "session_shutdown", reason: "quit" } as never);
+	} catch { /* a failing extension must not stop the session from being disposed */ }
+	session.dispose?.();
 }
 
 export function parseAuditorDecision(output: string): { approved: boolean; disapproved: boolean } {
@@ -78,11 +98,13 @@ const READ_ONLY_TOOL_PROGRESS: Record<string, { label: string; percentage: numbe
 	bash: { label: "Running verification commands...", percentage: 75 },
 };
 
-export function makeAuditorResourceLoader(systemPrompt = [
+const AUDITOR_SYSTEM_PROMPT = [
 	"You are a read-only completion auditor running in an isolated pi agent session.",
 	"Inspect the repository and decide whether the claimed goal completion is genuinely satisfied.",
 	"Never modify files. Never approve unless the actual user objective is complete.",
-].join("\n")): ResourceLoader {
+].join("\n");
+
+function makeAuditorResourceLoader(systemPrompt: string): ResourceLoader {
 	return {
 		getExtensions: () => ({ extensions: [], errors: [], runtime: createExtensionRuntime() }),
 		getSkills: () => ({ skills: [], diagnostics: [] }),
@@ -96,6 +118,22 @@ export function makeAuditorResourceLoader(systemPrompt = [
 		extendResources: () => {},
 		reload: async () => {},
 	};
+}
+
+/**
+ * What a child session (auditor or Oracle) loads. By default nothing: no
+ * extensions, skills or context files, so a permission extension in the main
+ * session does not apply to the child. That is isolation from our own tools,
+ * not a sandbox. With project resources on, the child loads the same packages and
+ * extensions as the main session, read from the real settings files, and the
+ * caller must call `bindExtensions` so they get their start event.
+ */
+export async function childSessionResources(cwd: string, projectResources: boolean, systemPrompt = AUDITOR_SYSTEM_PROMPT): Promise<{ resourceLoader: ResourceLoader }> {
+	if (!projectResources) return { resourceLoader: makeAuditorResourceLoader(systemPrompt) };
+	const agentDir = getAgentDir();
+	const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager: SettingsManager.create(cwd, agentDir), systemPrompt });
+	await resourceLoader.reload();
+	return { resourceLoader };
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- pi SDK types Model<any> idiomatically (pi-coding-agent sdk.d.ts)
@@ -276,8 +314,9 @@ export async function runGoalCompletionAuditor(args: {
 	const resolved = resolveAuditorModel(args.ctx, config);
 	const model = resolved.model;
 	const thinkingLevel = config.thinkingLevel;
+	let tokens = 0;
 	const failure = (output: string, error: string): GoalAuditorResult =>
-		({ approved: false, disapproved: true, output, model: modelLabel(model), thinkingLevel, error });
+		({ approved: false, disapproved: true, output, model: modelLabel(model), thinkingLevel, error, tokens });
 	if (resolved.error) return failure("", resolved.error);
 	const audit = createAuditProgress(args.onProgress);
 	try {
@@ -288,17 +327,24 @@ export async function runGoalCompletionAuditor(args: {
 			model,
 			thinkingLevel,
 			...resolveAuditorSessionModelOptions(args.ctx),
-			// E3: default = the empty isolated loader (deliberate isolation);
-			// when auditorProjectResources is on, let the runtime build its own
-			// loader so the project's skills/extensions reach the auditor.
-			...(projectResources
-				? { resourceLoaderOptions: { noExtensions: false, noSkills: false, noPromptTemplates: false, noThemes: false, noContextFiles: false } }
-				: { resourceLoader: makeAuditorResourceLoader() }),
+			...await childSessionResources(args.ctx.cwd, projectResources, AUDITOR_SYSTEM_PROMPT),
 			sessionManager: SessionManager.inMemory(args.ctx.cwd),
 			settingsManager: SettingsManager.inMemory({ compaction: { enabled: false } }),
 			tools: ["read", "grep", "find", "ls", "bash"],
-		} as Parameters<typeof createAgentSession>[0]);
-		const unsubscribe = session.subscribe((event) => audit.onEvent(event));
+		});
+		// Optional limits, both off by default: stop an audit at a time limit or after too many tool calls.
+		let limitHit: string | undefined;
+		let toolCalls = 0;
+		const stopForLimit = (why: string) => { if (!limitHit) { limitHit = why; session.abort(); } };
+		const timeoutMs = (config.auditorTimeoutMinutes ?? 0) * 60_000;
+		const limitTimer = timeoutMs > 0 ? setTimeout(() => stopForLimit(`ran longer than ${config.auditorTimeoutMinutes} ${config.auditorTimeoutMinutes === 1 ? "minute" : "minutes"}`), timeoutMs) : undefined;
+		limitTimer?.unref?.();
+		const maxToolCalls = config.auditorMaxToolCalls ?? 0;
+		const unsubscribe = session.subscribe((event) => {
+			if (event.type === "message_end") tokens += assistantTurnTokens(event.message);
+			if (event.type === "tool_execution_start" && maxToolCalls > 0 && ++toolCalls > maxToolCalls) stopForLimit(`used more than ${maxToolCalls} tool calls`);
+			audit.onEvent(event);
+		});
 		// Wire the external AbortSignal to abort the running session when fired
 		// This is the mechanism that makes Esc-to-skip actually stop the auditor.
 		const abortSession = () => { session.abort(); };
@@ -306,21 +352,24 @@ export async function runGoalCompletionAuditor(args: {
 
 		audit.start();
 		try {
+			if (projectResources) await session.bindExtensions({});
 			if (args.signal?.aborted) return failure("", "Auditor aborted.");
 			await session.prompt(buildGoalAuditorPrompt(args));
 		} finally {
 			args.signal?.removeEventListener("abort", abortSession);
+			clearTimeout(limitTimer);
 			audit.finish();
 			unsubscribe();
-			session.dispose?.();
+			await disposeChildSession(session);
 		}
 		// session.abort() does NOT throw — the agent loop returns normally with
 		// whatever output was captured before the abort. Check the signal after
 		// prompt completes and treat any abort as auditor-aborted regardless of
 		// whether an exception propagated.
 		if (args.signal?.aborted) return failure(audit.outputText(), "Auditor aborted.");
+		if (limitHit) return failure(audit.outputText(), `Audit stopped: the auditor ${limitHit} without a verdict. Request completion again to retry.`);
 		const output = audit.outputText();
-		return { ...parseAuditorDecision(output), output, model: modelLabel(model), thinkingLevel };
+		return { ...parseAuditorDecision(output), output, model: modelLabel(model), thinkingLevel, tokens };
 	} catch (error) {
 		const isAborted = args.signal?.aborted || (error instanceof Error && error.name === "AbortError");
 		return failure(audit.outputText(), isAborted ? "Auditor aborted." : (error instanceof Error ? error.message : String(error)));

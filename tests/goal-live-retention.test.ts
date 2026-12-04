@@ -1,9 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { LiveTailRetention, MAX_TRACKED_SESSIONS } from "../extensions/goal-live-retention.ts";
+import { LiveTailRetention, MAX_TRACKED_SESSIONS, sharedLiveRetention } from "../extensions/goal-live-retention.ts";
+import { contents, forgetSharedRetention, msg } from "./support/retention-helpers.ts";
 
-const msg = (role: string, content: string, timestamp: number): any => ({ role, content, timestamp });
-const contents = (messages: any[]): string[] => messages.map(message => message.content);
 const live = (messages: any[]): string[] => messages.filter(m => m.customType === "pi-goal-live-context").map(m => m.content);
 
 test("a run retains the initial block and its position until the run ends", () => {
@@ -241,4 +240,86 @@ test("the retained block stays the last message, so the whole request is reusabl
 	const out = retention.apply("s", base, { state: "B", scope: "g" });
 	assert.equal(out.messages.length, out.stableLength, "nothing follows the block");
 	assert.equal((out.messages.at(-1) as any).customType, "pi-goal-live-context");
+});
+
+test("serializable non-plain messages stay matched instead of resetting every request", () => {
+	class Odd { text: string; constructor(text: string) { this.text = text; } }
+	const retention = new LiveTailRetention();
+	const odd = { role: "toolResult", toolCallId: "c", content: [{ type: "text", text: "ok" }], details: new Odd("x"), timestamp: 2 };
+	const base: any[] = [msg("user", "h", 1), msg("assistant", "call", 1.5), odd];
+	retention.apply("s", base, { state: "B1", scope: "g" });
+	base.push(msg("assistant", "next", 3));
+	const out = retention.apply("s", base, { state: "B2", scope: "g" });
+	assert.equal(live(out.messages).length, 1);
+	assert.equal(live(out.messages)[0], "B1", "retained block stays pinned across turns");
+	assert.equal(retention.restartInfo().count, 0);
+});
+
+test("eviction is LRU so an active session outlives idle ones", () => {
+	const retention = new LiveTailRetention();
+	const base = [{ role: "user", content: "start" }];
+	retention.apply("active", base, { state: "B-active", scope: "g" });
+	for (let i = 0; i < MAX_TRACKED_SESSIONS - 1; i++) retention.apply(`idle-${i}`, base, { state: `B-${i}`, scope: "g" });
+	// Touch active before inserting one more session so idle-0 is evicted instead.
+	retention.apply("active", base, { state: "B-active-2", scope: "g" });
+	retention.apply("overflow", base, { state: "B-overflow", scope: "g" });
+	assert.deepEqual(retention.contents("active"), ["B-active"]);
+	assert.equal(retention.contents("idle-0"), undefined);
+});
+
+test("sharedLiveRetention survives reload and clearMatching isolates sibling sessions", () => {
+	forgetSharedRetention();
+	try {
+		const first = sharedLiveRetention();
+		first.apply('["s1","p","m"]', [msg("user", "h1", 1)], { state: "B1", scope: "g1" });
+		first.apply('["s2","p","m"]', [msg("user", "h2", 1)], { state: "B2", scope: "g2" });
+		const reloaded = sharedLiveRetention();
+		assert.equal(reloaded, first);
+		reloaded.clearMatching(key => key.startsWith('["s1",'));
+		assert.equal(reloaded.contents('["s1","p","m"]'), undefined);
+		assert.deepEqual(reloaded.contents('["s2","p","m"]'), ["B2"]);
+	} finally {
+		forgetSharedRetention();
+	}
+});
+
+test("trailing timestamp-less notes from another extension stay after the single block", () => {
+	const retention = new LiveTailRetention();
+	const first = retention.apply("s", [msg("user", "h", 1), { role: "user", content: "lens note 1" }], { state: "B1", scope: "g" });
+	assert.deepEqual(contents(first.messages), ["h", "B1", "lens note 1"]);
+	assert.equal(first.stableLength, 2);
+
+	const second = retention.apply("s", [msg("user", "h", 1), { role: "user", content: "lens note 2" }], { state: "B2", scope: "g" });
+	assert.deepEqual(contents(second.messages), ["h", "B1", "lens note 2"]);
+	assert.equal(second.stableLength, 2);
+
+	const dropped = retention.apply("s", [msg("user", "h", 1)], { state: "B3", scope: "g" });
+	assert.deepEqual(contents(dropped.messages), ["h", "B1"]);
+	assert.equal(dropped.stableLength, 2);
+	assert.equal(retention.restartInfo().count, 0);
+});
+
+test("small post-anchor edits by another extension keep the block pinned, while >2 edits reset", () => {
+	const retention = new LiveTailRetention();
+	const base = [msg("user", "h", 1)];
+	retention.apply("s", base, { state: "B1", scope: "g" });
+	const m1 = { role: "assistant", content: "a1", timestamp: 2 };
+	const m2 = { role: "assistant", content: "a2", timestamp: 3 };
+	const m3 = { role: "assistant", content: "a3", timestamp: 4 };
+	const grown = [...base, m1, m2, m3];
+	retention.apply("s", grown, { state: "B2", scope: "g" });
+	// Two post-anchor edits with preserved timestamps keep the block in place.
+	m1.content = "a1-annotated";
+	m2.content = "a2-annotated";
+	const tolerated = retention.apply("s", grown, { state: "B3", scope: "g" });
+	assert.deepEqual(contents(tolerated.messages), ["h", "B1", "a1-annotated", "a2-annotated", "a3"]);
+	assert.equal(retention.restartInfo().count, 0);
+	// A third edit in one request counts as a rewrite and re-anchors.
+	m1.content = "a1-v2";
+	m2.content = "a2-v2";
+	m3.content = "a3-v2";
+	const reset = retention.apply("s", grown, { state: "B4", scope: "g" });
+	assert.deepEqual(contents(reset.messages), ["h", "a1-v2", "a2-v2", "a3-v2", "B4"]);
+	assert.equal(retention.restartInfo().count, 1);
+	assert.match(retention.restartNote() ?? "", /Goal blocks restarted 1 time in 4 requests/);
 });

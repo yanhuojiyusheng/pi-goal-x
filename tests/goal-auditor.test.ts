@@ -414,3 +414,182 @@ test("resolveAuditorModel resolves explicit provider/model and falls back to the
 	} as never, {} as never);
 	assert.equal(unset.model, session);
 });
+
+test("runGoalCompletionAuditor stops an audit that runs past the time limit", async t => {
+	const cwd = tempDir("pi-goal-auditor-limit-");
+	try {
+		fs.mkdirSync(`${cwd}/.pi`, { recursive: true });
+		fs.writeFileSync(`${cwd}/.pi/pi-goal-x-settings.json`, JSON.stringify({ auditorTimeoutMinutes: 2 }));
+		const { invalidateGoalSettingsCache } = await import("../extensions/settings/files.ts");
+		invalidateGoalSettingsCache();
+		let release!: () => void;
+		let aborted = 0;
+		const mockSession = {
+			abort: () => { aborted++; release(); },
+			subscribe: () => () => {},
+			prompt: () => new Promise<void>(resolve => { release = resolve; }),
+		};
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		const pending = runGoalCompletionAuditor({
+			ctx: { cwd, model: undefined } as any,
+			goal: goal(),
+			detailedSummary: "test",
+			createSession: async () => ({ session: mockSession }) as any,
+		});
+		for (let i = 0; i < 20 && aborted === 0; i++) { await new Promise<void>(r => setImmediate(r)); t.mock.timers.tick(60_000); }
+		const result = await pending;
+		assert.equal(aborted, 1);
+		assert.equal(result.approved, false);
+		assert.match(result.error ?? "", /Audit stopped: the auditor ran longer than/);
+	} finally {
+		fs.rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("runGoalCompletionAuditor stops an audit that makes too many tool calls", async () => {
+	const cwd = tempDir("pi-goal-auditor-toolcap-");
+	try {
+		fs.mkdirSync(`${cwd}/.pi`, { recursive: true });
+		fs.writeFileSync(`${cwd}/.pi/pi-goal-x-settings.json`, JSON.stringify({ auditorMaxToolCalls: 100 }));
+		const { invalidateGoalSettingsCache } = await import("../extensions/settings/files.ts");
+		invalidateGoalSettingsCache();
+		let listener: ((event: unknown) => void) | undefined;
+		let release!: () => void;
+		let aborted = 0;
+		const mockSession = {
+			abort: () => { aborted++; release(); },
+			subscribe: (fn: (event: unknown) => void) => { listener = fn; return () => {}; },
+			prompt: () => new Promise<void>(resolve => {
+				release = resolve;
+				for (let i = 0; i < 150; i++) listener?.({ type: "tool_execution_start", toolName: "read", args: {} });
+			}),
+		};
+		const result = await runGoalCompletionAuditor({
+			ctx: { cwd, model: undefined } as any,
+			goal: goal(),
+			detailedSummary: "test",
+			createSession: async () => ({ session: mockSession }) as any,
+		});
+		assert.equal(aborted, 1, "aborts once, not once per extra call");
+		assert.match(result.error ?? "", /used more than 100 tool calls/);
+	} finally {
+		fs.rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("runGoalCompletionAuditor has no tool call or time limit unless one is set", async () => {
+	const cwd = tempDir("pi-goal-auditor-nolimit-");
+	try {
+		const { invalidateGoalSettingsCache } = await import("../extensions/settings/files.ts");
+		invalidateGoalSettingsCache();
+		let listener: ((event: unknown) => void) | undefined;
+		let aborted = 0;
+		const mockSession = {
+			abort: () => { aborted++; },
+			subscribe: (fn: (event: unknown) => void) => { listener = fn; return () => {}; },
+			prompt: async () => {
+				for (let i = 0; i < 300; i++) listener?.({ type: "tool_execution_start", toolName: "read", args: {} });
+			},
+		};
+		await runGoalCompletionAuditor({
+			ctx: { cwd, model: undefined } as any,
+			goal: goal(),
+			detailedSummary: "test",
+			createSession: async () => ({ session: mockSession }) as any,
+		});
+		assert.equal(aborted, 0);
+	} finally {
+		fs.rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("with project resources on, the auditor gets a loader built from the real settings and starts its extensions (#196)", async () => {
+	const cwd = tempDir("pi-goal-auditor-project-");
+	try {
+		const modelRegistry = { runtime: {}, find: () => undefined, getAvailable: () => [] };
+		for (const projectResources of [false, true]) {
+			let captured: any;
+			let bound = 0;
+			await runGoalCompletionAuditor({
+				ctx: { cwd, model: undefined, modelRegistry } as any,
+				goal: goal(),
+				detailedSummary: "test",
+				settings: { auditorProjectResources: projectResources } as any,
+				createSession: async (opts: any) => {
+					captured = opts;
+					return { session: { abort: () => {}, subscribe: () => () => {}, prompt: async () => {}, bindExtensions: async () => { bound++; } } } as any;
+				},
+			});
+			assert.equal("resourceLoaderOptions" in captured, false, "the SDK has no such option");
+			assert.match(captured.resourceLoader.getSystemPrompt(), /read-only completion auditor/);
+			assert.equal(bound, projectResources ? 1 : 0);
+			if (projectResources) {
+				assert.equal(captured.resourceLoader.reloaded, true);
+				assert.equal(captured.resourceLoader.options.settingsManager.fromDisk, true, "packages come from the settings files, not an empty in-memory manager");
+			} else {
+				assert.equal(captured.resourceLoader.options, undefined, "the default loader is the empty one");
+			}
+		}
+	} finally {
+		fs.rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("the auditor reports the tokens it spent and shuts its extensions down before disposing (#203, #205)", async () => {
+	const cwd = tempDir("pi-goal-auditor-test-");
+	try {
+		const order: string[] = [];
+		let listener: ((event: any) => void) | undefined;
+		const mockSession = {
+			abort: () => {},
+			subscribe: (next: (event: any) => void) => { listener = next; return () => {}; },
+			bindExtensions: async () => { order.push("bind"); },
+			prompt: async () => {
+				listener?.({ type: "message_end", message: { role: "assistant", usage: { input: 1000, output: 50, cacheRead: 5000 } } });
+				listener?.({ type: "message_end", message: { role: "assistant", usage: { input: 20, output: 30 } } });
+			},
+			extensionRunner: { hasHandlers: () => true, emit: async (event: { type: string }) => { order.push(event.type); } },
+			dispose: () => { order.push("dispose"); },
+		};
+		const result = await runGoalCompletionAuditor({
+			ctx: { cwd, model: undefined } as any,
+			goal: goal(),
+			detailedSummary: "test",
+			settings: { auditorProjectResources: true } as any,
+			createSession: async () => ({ session: mockSession }) as any,
+		});
+		assert.equal(result.tokens, 1100, "uncached input plus output, like the goal's own usage");
+		assert.deepEqual(order, ["bind", "session_shutdown", "dispose"]);
+	} finally {
+		fs.rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("a failed audit still reports its tokens, and a failing extension cannot block disposal", async () => {
+	const cwd = tempDir("pi-goal-auditor-test-");
+	try {
+		let listener: ((event: any) => void) | undefined;
+		let disposed = 0;
+		const mockSession = {
+			abort: () => {},
+			subscribe: (next: (event: any) => void) => { listener = next; return () => {}; },
+			prompt: async () => {
+				listener?.({ type: "message_end", message: { role: "assistant", usage: { input: 7, output: 3 } } });
+				throw new Error("provider down");
+			},
+			extensionRunner: { hasHandlers: () => true, emit: async () => { throw new Error("watcher crashed"); } },
+			dispose: () => { disposed++; },
+		};
+		const result = await runGoalCompletionAuditor({
+			ctx: { cwd, model: undefined } as any,
+			goal: goal(),
+			detailedSummary: "test",
+			createSession: async () => ({ session: mockSession }) as any,
+		});
+		assert.equal(result.error, "provider down");
+		assert.equal(result.tokens, 10);
+		assert.equal(disposed, 1);
+	} finally {
+		fs.rmSync(cwd, { recursive: true, force: true });
+	}
+});

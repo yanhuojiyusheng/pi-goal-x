@@ -26,8 +26,9 @@ import { goalSelectorLabel, otherOpenGoalCount } from "./goal-pool.ts";
 import { invalidateGoalPoolCache } from "./storage/goal-files.ts";
 import { checkpointTriggerPrompt } from "./prompts/goal-prompts.ts";
 import { consumeOracleFollowupMarker, hasPendingOracleAdviceForFocusedGoal } from "./goal-oracle.ts";
-import { LiveTailRetention } from "./goal-live-retention.ts";
+import { sharedLiveRetention } from "./goal-live-retention.ts";
 import { taskIndex } from "./goal-task-index.ts";
+import { sharedRequestTrace } from "./goal-request-trace.ts";
 import { goalContextParts } from "./goal-context-parts.ts";
 import { hasActiveDraft, rehydrateDraft } from "./goal-drafting.ts";
 import { syncTerminalInputPause } from "./goal-terminal-input.ts";
@@ -71,7 +72,7 @@ export type GoalEventsCore = GoalContextCore &
 	GoalToolProfile &
 	GoalUiRefresh &
 	HostSlice<"on" | "appendEntry" | "sendMessage"> &
-	StateSlice<"assignFocusedGoalId" | "goalWorkToolCalledThisTurn" | "hasExplicitSessionFocus" | "invalidate"> &
+	StateSlice<"assignFocusedGoalId" | "cacheStats" | "goalWorkToolCalledThisTurn" | "hasExplicitSessionFocus" | "invalidate"> &
 	FocusSlice<"appendEntry" | "load" | "setFocus"> &
 	ServiceSlice<"appendEvents" | "apply" | "beginTurn" | "endSession" | "endTurn" | "flushTurn" | "persist"> &
 	InterruptionSlice<"continueWithUser" | "finishTurn" | "ignoreAbort" | "isHeld" | "reset" | "settled"> &
@@ -87,13 +88,15 @@ export type GoalEventsCore = GoalContextCore &
 		| "scheduleNetworkErrorRetry"
 		| "setCheckpoint"
 	> &
-	SchedulerSlice<"begin" | "isDenied" | "message" | "pauseForError" | "recordWork" | "rejectCheckpoint" | "restore" | "resume" | "schedule" | "settled" | "shutdown" | "turn"> &
+	SchedulerSlice<"begin" | "isDenied" | "message" | "noteTool" | "pauseForError" | "recordWork" | "rejectCheckpoint" | "restore" | "resume" | "schedule" | "settled" | "shutdown" | "turn"> &
 	ViewSlice<"clear" | "clearAuditResult" | "stopAuditAnimation"> &
 	WatchSlice<"touchActivity">;
 import { filterGoalSessionContext, isStaleExtensionContextError } from "./goal-session-safety.ts";
 import { registerGoalContext } from "./goal-context.ts";
 import type { GoalMutationOutcome } from "./goal-service.ts";
 import { t } from "./i18n/index.ts";
+import { registerGoalRpc } from "./goal-rpc-bootstrap.ts";
+import type { GoalCore } from "./goal-state.ts";
 
 /** Normalize checkpoints independently: deleting old markers shifts the cached prefix. */
 export function compactGoalCheckpointContext(
@@ -171,20 +174,43 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 	const { pi } = core;
 	// Transients are keyed per session: the context hook of session B must never
 	// overwrite the set that session A's provider request will consume.
-	const liveRetention = new LiveTailRetention();
-	const sessionKeyFor = (ctx?: ExtensionContext): string =>
-		ctx?.sessionManager?.getSessionId?.() ? JSON.stringify([ctx.sessionManager.getSessionId(), ctx.model?.provider, ctx.model?.id]) : "unidentified";
-	type SessionOwner = {ctx: ExtensionContext; manager: ExtensionContext["sessionManager"]; storage: GoalStorageContext; keys: Set<string>};
+	const liveRetention = sharedLiveRetention();
+	const requestTrace = sharedRequestTrace();
+	const managerNumbers = new WeakMap<object, number>();
+	let managersSeen = 0;
+	const managerNumber = (manager: object): number => {
+		let number = managerNumbers.get(manager);
+		if (number === undefined) managerNumbers.set(manager, number = ++managersSeen);
+		return number;
+	};
+	const sessionIdFor = (ctx?: ExtensionContext): string | undefined => {
+		const manager = ctx?.sessionManager;
+		// A host that gives no session id still gives the same manager object for
+		// the whole session, so use that rather than retaining nothing.
+		return manager?.getSessionId?.() || (manager && typeof manager === "object" ? `manager-${managerNumber(manager)}` : undefined);
+	};
+	const sessionKeyFor = (ctx?: ExtensionContext): string => {
+		const id = sessionIdFor(ctx);
+		return id ? JSON.stringify([id, ctx?.model?.provider, ctx?.model?.id]) : "unidentified";
+	};
+	/** The start of every key of one conversation, whatever model it is using. */
+	const sessionKeyPrefix = (ctx?: ExtensionContext): string | undefined => {
+		const id = sessionIdFor(ctx);
+		return id ? `${JSON.stringify([id]).slice(0, -1)},` : undefined;
+	};
+	type SessionOwner = {ctx: ExtensionContext; manager: ExtensionContext["sessionManager"]; storage: GoalStorageContext};
 	let session: SessionOwner | undefined;
 	const contexts = new WeakMap<object, SessionOwner>();
-	const leases = new Map<string, SessionOwner>();
 	/** A context already seen under an earlier session owner must not touch its successor. */
 	const isSupersededContext = (ctx: object): boolean => contexts.has(ctx) && contexts.get(ctx) !== session;
 	pi.on("before_provider_request", (event, ctx) => {
 		if (ctx && isSupersededContext(ctx)) return;
 		try {
 			if (session && ctx && ctx.sessionManager !== session.manager) return;
-			return cacheGoalHistory(event.payload, liveRetention.contents(sessionKeyFor(ctx)));
+			const sessionKey = sessionKeyFor(ctx);
+			const changed = cacheGoalHistory(event.payload, liveRetention.contents(sessionKey));
+			requestTrace.observe(sessionKey, changed ?? event.payload);
+			return changed;
 		}
 		catch (error) { if (!isStaleExtensionContextError(error)) throw error; }
 	});
@@ -203,12 +229,6 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 		if (core.scheduler.isDenied()) ctx.abort?.();
 		if (session) contexts.set(ctx, session);
 		const sessionKey = sessionKeyFor(ctx);
-		if (session) {
-			leases.set(sessionKey, session);
-			session.keys.add(sessionKey);
-			if (leases.size > 16) leases.delete(leases.keys().next().value!);
-			if (session.keys.size > 16) session.keys.delete(session.keys.values().next().value!);
-		}
 		if (sessionKey === "unidentified") liveRetention.clear(sessionKey);
 		const parts = goalContextParts(core, ctx);
 		if (parts) {
@@ -278,6 +298,7 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 				reason: commandInstructions("A goal draft is in progress. Finish it with propose_goal_draft, or ask the user to run /goal-cancel.", core.loadedCommands),
 			};
 		}
+		if (event.toolName !== "get_goal") core.scheduler.noteTool();
 		// Track Oracle work attempts; this does not authorize scheduling.
 		if (isMeaningfulProgressToolCall(event.toolName, event.input)) {
 			core.state.goalWorkToolCalledThisTurn = true;
@@ -319,6 +340,10 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 		const tokens = assistantTurnTokens(message);
 		core.watch.touchActivity(); // F5
 		core.progress.charge(ctx, { completedTurnTokens: tokens });
+		if (!isAbortedAssistantMessage(message) && !isErrorAssistantMessage(message)) {
+			const warning = core.state.cacheStats.record((message as { usage?: unknown } | undefined)?.usage, core.state.goal?.id);
+			if (warning) ctx.ui.notify([warning, liveRetention.restartNote(), requestTrace.note()].filter(Boolean).join(" "), "warning");
+		}
 		core.interruption.finishTurn(ctx);
 
 		if (isAbortedAssistantMessage(message)) {
@@ -387,23 +412,32 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 		const unsubscribe = core.terminalInputUnsubscribe;
 		core.terminalInputUnsubscribe = null;
 		run(() => unsubscribe?.());
+		// Pi keeps one event bus across reloads: a core that stays subscribed would answer "unavailable" beside the new one.
+		const stopRpc = core.rpcUnsubscribe;
+		core.rpcUnsubscribe = null;
+		run(() => stopRpc?.());
 		if (outgoing && core.state.goal) run(() => {core.goalService.persist(outgoing.storage);});
 		run(() => core.view.clear(outgoing?.ctx ?? ctx));
-		if (outgoing) for (const key of outgoing.keys) {
-			if (leases.get(key) !== outgoing) continue;
-			liveRetention.clear(key);
-			leases.delete(key);
-		}
 		if (failure) throw failure;
 	}
 
 	async function startSession(event: {reason?: string}, ctx: ExtensionContext): Promise<void> {
 		teardown(ctx);
+		// Only a reload keeps the retained blocks: it is the same conversation, and the
+		// history check drops them if anything changed. Any other start begins clean.
+		// Only this conversation is forgotten: another session in the same process keeps its blocks.
+		if (event.reason !== "reload") {
+			let prefix: string | undefined;
+			try { prefix = sessionKeyPrefix(ctx); } catch { /* a stale context: forget everything, as before */ }
+			const mine = (key: string) => prefix === undefined || key === "unidentified" || key.startsWith(prefix);
+			liveRetention.clearMatching(mine);
+		}
 		try {
 			configureLocale(loadGoalSettings(ctx.cwd).locale);
-			const owner: SessionOwner = {ctx, manager: ctx.sessionManager, storage: goalStorageContext(ctx), keys: new Set()};
+			const owner: SessionOwner = {ctx, manager: ctx.sessionManager, storage: goalStorageContext(ctx)};
 			session = owner;
 			core.sessionOwner = owner;
+			core.rpcUnsubscribe = registerGoalRpc(core as unknown as GoalCore); // the one core every module shares
 			contexts.set(ctx, owner);
 			invalidateGoalSettingsCache();
 			invalidateGoalPoolCache();
