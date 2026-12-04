@@ -29,6 +29,7 @@ export type GoalContextCore = GoalFocusedGoalAccess &
 	WatchSlice<"checkStall">;
 import { loadGoalSettings } from "./settings/resolve.ts";
 import {
+	focusedTask,
 	goalPromptParts,
 	staleContinuationPrompt,
 	unfocusedOpenGoalsPrompt,
@@ -167,6 +168,7 @@ function blockedState(core: GoalContextCore, goal: GoalRecord): string {
 function activeState(core: GoalContextCore, ctx: ExtensionContext, goal: GoalRecord, ledgerEvents: () => GoalLedgerEvent[]): GoalContextParts {
 	const settings = loadGoalSettings(ctx.cwd);
 	const { state: policy, pointer } = goalPromptParts(goal, { ...settings, commands: core.loadedCommands }, ctx.getContextUsage?.());
+	const taskId = focusedTask(goal, settings)?.id;
 	// One block, one position: the pointer joins the policy here so the model
 	// reads the current step and the rules it belongs to as one string. The
 	// auditor rejection below also joins the block, so no second message can
@@ -207,5 +209,5 @@ function activeState(core: GoalContextCore, ctx: ExtensionContext, goal: GoalRec
 	}
 	// A note is one-shot too, so its presence is part of the scope: the request
 	// after the note drops the block that carried it instead of repeating it.
-	return { state, scope: `${goalScope(goal)}:${reanchor ? "note" : ""}`, reanchor };
+	return { state, taskId, scope: `${goalScope(goal)}:${reanchor ? "note" : ""}`, reanchor };
 }

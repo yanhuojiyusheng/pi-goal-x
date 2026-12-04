@@ -236,10 +236,11 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 			// request of this run is a literal extension of the earlier one and the
 			// provider can reuse the whole cached prefix. The block is refreshed
 			// when the run ends, when its scope changes, and when it has to carry a
-			// one-shot note; a task that just finished also forces the refresh so
-			// the header cannot advertise work that is already done.
+			// one-shot note; a retained task that is no longer pending (completed,
+			// skipped, or removed) also forces a refresh so the header cannot
+			// advertise stale work.
 			const retainedTaskId = liveRetention.taskId(sessionKey);
-			if (retainedTaskId !== undefined && core.state.goal?.status === "active" && taskIndex(core.state.goal.taskList?.tasks).byId.get(retainedTaskId)?.status === "complete") {
+			if (retainedTaskId !== undefined && core.state.goal?.status === "active" && taskIndex(core.state.goal.taskList?.tasks).byId.get(retainedTaskId)?.status !== "pending") {
 				liveRetention.clear(sessionKey);
 			}
 			const { messages: retained } = liveRetention.apply(sessionKey, base, parts);

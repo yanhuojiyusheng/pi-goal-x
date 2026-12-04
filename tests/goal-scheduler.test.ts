@@ -933,6 +933,67 @@ test("prompt cache: model changes and missing identities cannot replay another r
 	assert.match(restarted.at(-1).content, /234567 tokens/);
 });
 
+test("prompt cache: completing, skipping, or replacing the focused task refreshes the single block mid-run", async t => {
+	const h = await fixture(t);
+	h.core.state.goal!.taskList = {
+		blockCompletion: true,
+		proposedAt: "2026-09-01T00:00:00.000Z",
+		tasks: [
+			{id: "t1", title: "First", status: "pending"},
+			{id: "t2", title: "Second", status: "pending"},
+			{id: "t3", title: "Third", status: "pending"},
+		],
+	};
+	const history: any[] = [{role: "user", content: "Work on tasks", timestamp: 1}];
+	const request = async () => (await h.handlers.context_with_system!({messages: history}, h.ctx)).messages as any[];
+	const liveBlocks = (messages: any[]) => messages.filter(m => m.customType === "pi-goal-live-context");
+
+	const first = await request();
+	assert.equal(liveBlocks(first).length, 1);
+	assert.equal(first.at(-1).customType, "pi-goal-live-context");
+	assert.match(first.at(-1).content, /taskId=t1\b/);
+
+	// While the focused task stays pending, usage/focus bookkeeping keeps the block pinned.
+	h.core.state.goal!.usage.tokensUsed = 5000;
+	h.core.state.goal!.currentTaskId = "t1";
+	history.push({role: "assistant", content: "working on t1", timestamp: 2});
+	const second = await request();
+	assert.deepEqual(second.slice(0, first.length), first, "pending task keeps the single block pinned in place");
+	assert.equal(liveBlocks(second).length, 1);
+	assert.match(liveBlocks(second)[0].content, /taskId=t1\b/);
+
+	// Completing t1 refreshes the block at the tail without waiting for agent_end.
+	h.core.state.goal!.taskList!.tasks[0]!.status = "complete";
+	history.push({role: "assistant", content: "finished t1", timestamp: 3});
+	const third = await request();
+	assert.equal(liveBlocks(third).length, 1);
+	assert.equal(third.at(-1).customType, "pi-goal-live-context");
+	assert.match(third.at(-1).content, /taskId=t2\b/);
+	assert.doesNotMatch(third.at(-1).content, /taskId=t1\b/);
+
+	// Skipping t2 refreshes the block at the tail to the next pending task.
+	h.core.state.goal!.taskList!.tasks[1]!.status = "skipped";
+	history.push({role: "assistant", content: "skipped t2", timestamp: 4});
+	const fourth = await request();
+	assert.equal(liveBlocks(fourth).length, 1);
+	assert.equal(fourth.at(-1).customType, "pi-goal-live-context");
+	assert.match(fourth.at(-1).content, /taskId=t3\b/);
+	assert.doesNotMatch(fourth.at(-1).content, /taskId=t2\b/);
+
+	// Replacing the task list removes t3 and refreshes the block to the replacement task.
+	h.core.state.goal!.taskList = {
+		blockCompletion: true,
+		proposedAt: "2026-09-01T00:00:00.000Z",
+		tasks: [{id: "t4", title: "Replacement", status: "pending"}],
+	};
+	history.push({role: "assistant", content: "replaced tasks", timestamp: 5});
+	const fifth = await request();
+	assert.equal(liveBlocks(fifth).length, 1);
+	assert.equal(fifth.at(-1).customType, "pi-goal-live-context");
+	assert.match(fifth.at(-1).content, /taskId=t4\b/);
+	assert.doesNotMatch(fifth.at(-1).content, /taskId=t3\b/);
+});
+
 for (const order of ['prepare-first', 'agent-first']) test(`rejected checkpoints preserve a replacement goal through ${order} startup and cancellation`, async t => {
 	const h=await fixture(t,10);
 	const before=readFileSync(path.join(h.cwd,h.core.state.goal!.activePath!),'utf8');
