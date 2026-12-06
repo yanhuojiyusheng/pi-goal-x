@@ -323,3 +323,28 @@ test("small post-anchor edits by another extension keep the block pinned, while 
 	assert.equal(retention.restartInfo().count, 1);
 	assert.match(retention.restartNote() ?? "", /Goal blocks restarted 1 time in 4 requests/);
 });
+
+test("clear and clearConversation record a restart reason only when dropping a retained block", () => {
+	const retention = new LiveTailRetention();
+	const ctxA = { sessionManager: { getSessionId: () => "conv-a" }, model: { provider: "p", id: "m1" } };
+	const ctxB = { sessionManager: { getSessionId: () => "conv-b" }, model: { provider: "p", id: "m1" } };
+	const keyA = retention.sessionKeyFor(ctxA);
+	const keyB = retention.sessionKeyFor(ctxB);
+
+	// Clearing when nothing is retained does not count as a restart.
+	retention.clearConversation(ctxA, "/goal-resume requested a refresh");
+	assert.equal(retention.restartInfo().count, 0);
+
+	retention.apply(keyA, [msg("user", "a1", 1)], { state: "BA", scope: "g" });
+	retention.apply(keyB, [msg("user", "b1", 1)], { state: "BB", scope: "g" });
+
+	retention.clearConversation(ctxA, "/goal-resume requested a refresh");
+	assert.equal(retention.contents(keyA), undefined);
+	assert.deepEqual(retention.contents(keyB), ["BB"]);
+	assert.equal(retention.restartInfo().count, 1);
+	assert.equal(retention.restartInfo().last, "/goal-resume requested a refresh");
+
+	// A second clear on the same already-cleared conversation is a no-op.
+	retention.clear(keyA, "the agent run ended");
+	assert.equal(retention.restartInfo().count, 1);
+});

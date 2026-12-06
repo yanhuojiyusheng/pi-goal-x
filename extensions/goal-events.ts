@@ -176,28 +176,8 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 	// overwrite the set that session A's provider request will consume.
 	const liveRetention = sharedLiveRetention();
 	const requestTrace = sharedRequestTrace();
-	const managerNumbers = new WeakMap<object, number>();
-	let managersSeen = 0;
-	const managerNumber = (manager: object): number => {
-		let number = managerNumbers.get(manager);
-		if (number === undefined) managerNumbers.set(manager, number = ++managersSeen);
-		return number;
-	};
-	const sessionIdFor = (ctx?: ExtensionContext): string | undefined => {
-		const manager = ctx?.sessionManager;
-		// A host that gives no session id still gives the same manager object for
-		// the whole session, so use that rather than retaining nothing.
-		return manager?.getSessionId?.() || (manager && typeof manager === "object" ? `manager-${managerNumber(manager)}` : undefined);
-	};
-	const sessionKeyFor = (ctx?: ExtensionContext): string => {
-		const id = sessionIdFor(ctx);
-		return id ? JSON.stringify([id, ctx?.model?.provider, ctx?.model?.id]) : "unidentified";
-	};
-	/** The start of every key of one conversation, whatever model it is using. */
-	const sessionKeyPrefix = (ctx?: ExtensionContext): string | undefined => {
-		const id = sessionIdFor(ctx);
-		return id ? `${JSON.stringify([id]).slice(0, -1)},` : undefined;
-	};
+	const sessionKeyFor = (ctx?: ExtensionContext): string => liveRetention.sessionKeyFor(ctx);
+	const sessionKeyPrefix = (ctx?: ExtensionContext): string | undefined => liveRetention.sessionPrefixFor(ctx);
 	type SessionOwner = {ctx: ExtensionContext; manager: ExtensionContext["sessionManager"]; storage: GoalStorageContext};
 	let session: SessionOwner | undefined;
 	const contexts = new WeakMap<object, SessionOwner>();
@@ -241,7 +221,7 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 			// advertise stale work.
 			const retainedTaskId = liveRetention.taskId(sessionKey);
 			if (retainedTaskId !== undefined && core.state.goal?.status === "active" && taskIndex(core.state.goal.taskList?.tasks).byId.get(retainedTaskId)?.status !== "pending") {
-				liveRetention.clear(sessionKey);
+				liveRetention.clear(sessionKey, "the focused task left pending");
 			}
 			const { messages: retained } = liveRetention.apply(sessionKey, base, parts);
 			return retained;
@@ -344,6 +324,15 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 		if (!isAbortedAssistantMessage(message) && !isErrorAssistantMessage(message)) {
 			const warning = core.state.cacheStats.record((message as { usage?: unknown } | undefined)?.usage, core.state.goal?.id);
 			if (warning) ctx.ui.notify([warning, liveRetention.restartNote(), requestTrace.note()].filter(Boolean).join(" "), "warning");
+		}
+		// Re-anchor once the model stops replying (not mid tool-loop), including
+		// when queued follow-up messages drain before agent_end fires.
+		const stopReason = asRecord(message)?.stopReason;
+		const toolResults = Array.isArray((event as { toolResults?: unknown }).toolResults)
+			? (event as { toolResults: unknown[] }).toolResults
+			: [];
+		if (!isSupersededContext(ctx) && (stopReason === "stop" || stopReason === "length") && toolResults.length === 0) {
+			liveRetention.clear(sessionKeyFor(ctx), "the model stopped replying");
 		}
 		core.interruption.finishTurn(ctx);
 
@@ -564,7 +553,7 @@ export function registerGoalEvents(core: GoalEventsCore): void {
 		// run's first request anchor a fresh one with the state as it is then.
 		// Keeping it would pin the model to a snapshot taken when this run began,
 		// and a block that no longer fits the history cannot be replayed anyway.
-		if (!isSupersededContext(ctx)) liveRetention.clear(sessionKeyFor(ctx));
+		if (!isSupersededContext(ctx)) liveRetention.clear(sessionKeyFor(ctx), "the agent run ended");
 		const endedGoalId = core.runningGoalId;
 		core.runningGoalId = null;
 		continuationAfterSettleFor = null;

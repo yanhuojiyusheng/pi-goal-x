@@ -994,6 +994,89 @@ test("prompt cache: completing, skipping, or replacing the focused task refreshe
 	assert.doesNotMatch(fifth.at(-1).content, /taskId=t3\b/);
 });
 
+test("prompt cache: stopping a model reply re-anchors before the next turn while tool loops stay pinned", async t => {
+	const h = await fixture(t);
+	showUsageLine(h.cwd);
+	const history: any[] = [{role: "user", content: "Work on the goal", timestamp: 1}];
+	const request = async () => (await h.handlers.context_with_system!({messages: history}, h.ctx)).messages as any[];
+	const liveIndex = (messages: any[]) => messages.findIndex(m => m.customType === "pi-goal-live-context");
+
+	const first = await request();
+	assert.equal(liveIndex(first), 1);
+
+	// A tool-use turn keeps the block pinned at its original anchor.
+	h.core.state.goal!.usage.tokensUsed = 1111;
+	const toolCall = {role: "assistant", stopReason: "toolUse", content: [{type: "toolCall", id: "c1", name: "read", arguments: {path: "README.md"}}], timestamp: 2};
+	const toolResult = {role: "toolResult", toolCallId: "c1", toolName: "read", content: [{type: "text", text: "ok"}], isError: false, timestamp: 3};
+	history.push(toolCall, toolResult);
+	await h.handlers.turn_end!({message: toolCall, toolResults: [toolResult]}, h.ctx);
+	const afterTool = await request();
+	assert.deepEqual(afterTool.slice(0, first.length), first, "tool loop extends the pinned prefix");
+	assert.equal(liveIndex(afterTool), 1);
+
+	// A transient error turn stays pinned so Pi's automatic retry reuses the cache.
+	await h.handlers.turn_end!({message: {role: "assistant", stopReason: "error", usage: {}}, toolResults: []}, h.ctx);
+	const afterError = await request();
+	assert.equal(liveIndex(afterError), 1);
+
+	// Once the model stops replying (stopReason=stop), re-anchor even before agent_end fires
+	// (e.g. when a queued follow-up drains within the same run).
+	const stoppedReply = {role: "assistant", stopReason: "stop", content: [{type: "text", text: "Done with step 1"}], timestamp: 4};
+	history.push(stoppedReply, {role: "user", content: "Follow-up", timestamp: 5});
+	await h.handlers.turn_end!({message: stoppedReply, toolResults: []}, h.ctx);
+	const afterStop = await request();
+	assert.equal(liveIndex(afterStop), afterStop.length - 1, "block re-anchors at the tail after stop");
+	assert.match(afterStop.at(-1).content, /1111 tokens/);
+
+	// Length-terminated replies also stop the model and re-anchor before the next turn.
+	h.core.state.goal!.usage.tokensUsed = 2222;
+	const lengthReply = {role: "assistant", stopReason: "length", content: [{type: "text", text: "Truncated"}], timestamp: 6};
+	history.push(lengthReply, {role: "user", content: "Continue", timestamp: 7});
+	await h.handlers.turn_end!({message: lengthReply, toolResults: []}, h.ctx);
+	const afterLength = await request();
+	assert.equal(liveIndex(afterLength), afterLength.length - 1, "block re-anchors at the tail after length stop");
+	assert.match(afterLength.at(-1).content, /2222 tokens/);
+});
+
+test("prompt cache: /goal-resume re-anchors the live block even mid-run, with or without text", async t => {
+	const h = await fixture(t);
+	showUsageLine(h.cwd);
+	const history: any[] = [{role: "user", content: "Start goal", timestamp: 1}];
+	const request = async (ctx: ExtensionContext = h.ctx) => (await h.handlers.context_with_system!({messages: history}, ctx)).messages as any[];
+	const liveIndex = (messages: any[]) => messages.findIndex(m => m.customType === "pi-goal-live-context");
+
+	// Start a sibling session to verify /goal-resume only clears the current conversation.
+	const siblingCtx = {...h.ctx, sessionManager: {...h.ctx.sessionManager, getSessionId: () => "sibling-owner"}} as unknown as ExtensionContext;
+	const siblingFirst = await request(siblingCtx);
+	assert.equal(liveIndex(siblingFirst), 1);
+
+	h.begin();
+	h.ctx.isIdle = () => false;
+	const first = await request();
+	assert.equal(liveIndex(first), 1);
+
+	// Mid-run /goal-resume without text must re-anchor without waiting for agent_end.
+	h.core.state.goal!.usage.tokensUsed = 3333;
+	history.push({role: "assistant", content: "mid-run work", timestamp: 2});
+	await h.runCommand("goal-resume", "");
+	const afterBareResume = await request();
+	assert.equal(liveIndex(afterBareResume), afterBareResume.length - 1, "bare /goal-resume re-anchors at the tail");
+	assert.match(afterBareResume.at(-1).content, /3333 tokens/);
+
+	// Mid-run /goal-resume with steering text also re-anchors at the tail.
+	h.core.state.goal!.usage.tokensUsed = 4444;
+	h.core.lifecycle.persist(h.ctx);
+	history.push({role: "user", content: "focus on tests", timestamp: 3});
+	await h.runCommand("goal-resume", "focus on tests");
+	const afterTextResume = await request();
+	assert.equal(liveIndex(afterTextResume), afterTextResume.length - 1, "/goal-resume <text> re-anchors at the tail");
+	assert.match(afterTextResume.at(-1).content, /4444 tokens/);
+
+	// The sibling session kept its own anchor untouched.
+	const siblingNext = await request(siblingCtx);
+	assert.equal(liveIndex(siblingNext), 1, "sibling session stays pinned");
+});
+
 for (const order of ['prepare-first', 'agent-first']) test(`rejected checkpoints preserve a replacement goal through ${order} startup and cancellation`, async t => {
 	const h=await fixture(t,10);
 	const before=readFileSync(path.join(h.cwd,h.core.state.goal!.activePath!),'utf8');

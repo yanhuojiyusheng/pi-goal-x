@@ -388,11 +388,17 @@ export function registerGoalCommands(core: GoalCommandsCore): void {
 	async function handleGoalResume(ctx: ExtensionContext, rawArgs = ""): Promise<void> {
 		// Send any text first, so no early return below can drop it.
 		const text = rawArgs.trim();
-		if (text) core.pi.sendUserMessage(text, { deliverAs: ctx.isIdle() ? "followUp" : "steer" });
+		if (text) {
+			sharedLiveRetention().clearConversation(ctx, "/goal-resume requested a refresh");
+			core.pi.sendUserMessage(text, { deliverAs: ctx.isIdle() ? "followUp" : "steer" });
+		}
 		core.reconcileFocusedGoalFromDisk(ctx);
 		if (await pickWhenUnfocused(ctx, t("Resume or focus open goal")) === "cancelled") return;
 		if (!core.state.goal) { ctx.ui.notify(t("No goal is focused."), "warning"); return; }
 		if (!core.scheduler.resume(ctx)) return;
+		// Explicit /goal-resume always re-anchors the live goal block on the next
+		// request, including when invoked mid-run while the goal is already active.
+		sharedLiveRetention().clearConversation(ctx, "/goal-resume requested a refresh");
 		ctx.ui.notify(t("Goal resumed; autonomous allowance renewed."), "info");
 		// Append ledger event for resumption
 		try {

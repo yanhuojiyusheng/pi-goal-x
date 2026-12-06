@@ -138,11 +138,42 @@ function makeLiveMessage(content: string): LiveMessage {
 	};
 }
 
+export interface LiveRetentionContext {
+	sessionManager?: { getSessionId?: () => string | undefined } | undefined;
+	model?: { provider?: string; id?: string } | undefined;
+}
+
 export class LiveTailRetention {
 	private readonly sessions = new Map<string, SessionRetention>();
+	private readonly managerNumbers = new WeakMap<object, number>();
+	private managersSeen = 0;
 	private requests = 0;
 	private restarts = 0;
 	private lastRestart: { why: string; request: number } | undefined;
+
+	private sessionIdFor(ctx?: LiveRetentionContext): string | undefined {
+		const manager = ctx?.sessionManager;
+		// A host that gives no session id still gives the same manager object for
+		// the whole session, so use that rather than retaining nothing.
+		if (!manager || typeof manager !== "object") return undefined;
+		const id = manager.getSessionId?.();
+		if (id) return id;
+		let number = this.managerNumbers.get(manager);
+		if (number === undefined) this.managerNumbers.set(manager, number = ++this.managersSeen);
+		return `manager-${number}`;
+	}
+
+	/** Per-conversation, per-model retention key shared across hooks and commands. */
+	sessionKeyFor(ctx?: LiveRetentionContext): string {
+		const id = this.sessionIdFor(ctx);
+		return id ? JSON.stringify([id, ctx?.model?.provider, ctx?.model?.id]) : "unidentified";
+	}
+
+	/** The start of every key of one conversation, whatever model it is using. */
+	sessionPrefixFor(ctx?: LiveRetentionContext): string | undefined {
+		const id = this.sessionIdFor(ctx);
+		return id ? `${JSON.stringify([id]).slice(0, -1)},` : undefined;
+	}
 
 	apply<T>(sessionKey: string, base: readonly T[], fresh: FreshLiveBlock | null): { messages: Array<T | LiveMessage>; transientContents: string[]; stableLength: number } {
 		if (fresh === null) {
@@ -287,14 +318,38 @@ export class LiveTailRetention {
 		return this.sessions.get(sessionKey)?.retained?.taskId;
 	}
 
-	clear(sessionKey?: string): void {
-		if (sessionKey === undefined) this.sessions.clear();
-		else this.sessions.delete(sessionKey);
+	clear(sessionKey?: string, why?: string): void {
+		if (sessionKey === undefined) {
+			const hadRetained = why !== undefined && [...this.sessions.values()].some(session => session.retained !== undefined);
+			this.sessions.clear();
+			if (hadRetained && why !== undefined) this.noteReset(why);
+			return;
+		}
+		const existing = this.sessions.get(sessionKey);
+		this.sessions.delete(sessionKey);
+		if (why !== undefined && existing?.retained !== undefined) this.noteReset(why);
 	}
 
 	/** Forget the sessions whose key matches, and leave every other session in the process alone. */
-	clearMatching(matches: (sessionKey: string) => boolean): void {
-		for (const key of [...this.sessions.keys()]) if (matches(key)) this.sessions.delete(key);
+	clearMatching(matches: (sessionKey: string) => boolean, why?: string): void {
+		let hadRetained = false;
+		for (const key of [...this.sessions.keys()]) {
+			if (!matches(key)) continue;
+			if (this.sessions.get(key)?.retained !== undefined) hadRetained = true;
+			this.sessions.delete(key);
+		}
+		if (hadRetained && why !== undefined) this.noteReset(why);
+	}
+
+	/** Drop any retained block for this conversation across models so the next request re-anchors. */
+	clearConversation(ctx?: LiveRetentionContext, why?: string): void {
+		let prefix: string | undefined;
+		try { prefix = this.sessionPrefixFor(ctx); } catch { /* stale context: fall back to clearing unidentified */ }
+		if (prefix === undefined) {
+			this.clear("unidentified", why);
+			return;
+		}
+		this.clearMatching(key => key === "unidentified" || key.startsWith(prefix), why);
 	}
 
 	private noteReset(why: string): void {
@@ -319,7 +374,7 @@ export class LiveTailRetention {
 
 const SHARED = Symbol.for("pi-goal-x.liveRetention");
 /** Bump when the retained state changes shape, so a reload never reads an older one. */
-const SHARED_VERSION = 2;
+const SHARED_VERSION = 3;
 
 /**
  * One retention for the whole process. Pi loads the extension again on /reload,
